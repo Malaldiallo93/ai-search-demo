@@ -3,6 +3,7 @@ import sys
 import json
 import gradio as gr
 import numpy as np
+import copy
 # Use a pipeline as a high-level helper
 import pymupdf
 import torch
@@ -34,6 +35,7 @@ from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
 from pprint import pp
+from sklearn.preprocessing import MinMaxScaler
 from embedding_model import (
     DB_NAME,
     EMBEDDINGS
@@ -43,11 +45,11 @@ K = 50
 N = 25
 search_kwargs = {'k':K}
 DB = FAISS.load_local(DB_NAME, EMBEDDINGS, allow_dangerous_deserialization=True).as_retriever(search_kwargs=search_kwargs)
-COMPRESSOR_FLASH = FlashrankRerank(top_n=N)
-COMPRESSION_RETRIEVER_FLASH = ContextualCompressionRetriever(
-    base_compressor=COMPRESSOR_FLASH,
-    base_retriever=DB
-)
+# COMPRESSOR_FLASH = FlashrankRerank(top_n=N)
+# COMPRESSION_RETRIEVER_FLASH = ContextualCompressionRetriever(
+#     base_compressor=COMPRESSOR_FLASH,
+#     base_retriever=DB
+# )
 
 COMPRESSOR_COHERE = CohereRerank(top_n=N, model='rerank-english-v3.0')
 
@@ -57,29 +59,9 @@ COMPRESSION_RETRIEVER_COHERE = ContextualCompressionRetriever(
 )
 
 
-client_openai = OpenAI(
-    api_key=os.environ.get("OPENAI_API_KEY")
-)
-
-
-# co = cohere.Client(api_key=os.environ('COHERE_API_KEY'))
-
-def add_text(history, text: str):
-    # if not text:
-    #     raise gr.Error('enter text')
-    history = history + [(text,'')]
-    return history
-
-def remove_duplicate_docs(docs, k=10):
-    new_docs = []
-    unique_ids = set()
-    for doc in docs:
-        if doc.metadata['file_id'] not in unique_ids:
-            new_docs.append(doc)
-            unique_ids.add(doc.metadata['file_id'])
-            if len(unique_ids) >= k:
-                break
-    return new_docs
+# client_openai = OpenAI(
+#     api_key=os.environ.get("OPENAI_API_KEY")
+# )
 
 def rank_reordering(docs, k=10):
     rerank_ranking = {doc.metadata['file_id']: [] for doc in docs}
@@ -106,37 +88,140 @@ def rank_reordering(docs, k=10):
                 break
     return new_docs[:k]
 
-def pad(s, length, c=' ', side='r'):
-    while len(s) < length:
-        if side=='r':
-            s = s + c
-        elif side=='l':
-            s = c + s
-    return s[:length]
+def flatten(list_of_lists:List[List[str]]) -> List[str]:
+    """Flatten a list of list.
+    Args:
+        list_of_lists (List[List[str]]): List of lists to flatten.
+    Returns:
+        List[str]: Flattened list.
+    """
+    # print(list_of_lists)
 
-def prompt_ranking(history, search_text, threshold):
-    
+    return [doc for list in list_of_lists for doc in list]
+
+def get_single_search(search_text):
     print(f'''Search text : {search_text}''')
-    
     docs_cohere = COMPRESSION_RETRIEVER_COHERE.invoke(
         input=search_text
-    )        
-    response_content = ''
+    )
+    return docs_cohere
+
+def sum_scores(docs):
+    total_score = np.sum([doc.metadata['relevance_score'] for doc in docs])
+    return total_score
+
+def sort_and_scale(scores, threshold):
+    scores = list(sorted(scores, key=lambda x : x[1], reverse=True))
+    docs, scores = zip(*scores)
+    scores = np.array(scores)
+    scaler = MinMaxScaler()
+    tmp = scaler.fit_transform(scores.reshape(-1, 1))
+    indices = np.where(tmp.squeeze() > threshold)[0]
+    scores = tmp[indices]
+    docs = docs[:indices[-1]]
+    return [[doc, score] for doc, score in zip(docs, scores)]
+
+
+def aggregate_multiple_search(docs:List[List[Document]], threshold:float):
+    initial_search_docs = docs[0]
+    new_docs_search = []
+    for initial in initial_search_docs:
+        new_docs = []
+        new_docs.append(initial)
+        initial_idx = initial.metadata['content_id']
+        initial_id = '/'.join((initial.metadata['category'], initial.metadata['file_id']))
+        for other_search in docs[1:]:
+            for other in other_search:
+                other_idx = other.metadata['content_id']
+                other_id = '/'.join((other.metadata['category'], other.metadata['file_id']))
+                
+                other_copy = copy.deepcopy(other)
+                other_copy.metadata['content_id'] = '-'*len(str(other.metadata['content_id']))
+                other_copy.metadata['file_id'] = '-'*len(other.metadata['file_id'])
+                other_copy.metadata['category'] = '-'*len(other.metadata['category'])
+                # print(f'''{initial_idx} == {other_idx}''')
+                # print(f'''{initial_id} == {other_id}''')
+                if initial_id==other_id:
+                    new_docs.append(other_copy)
+        new_docs_search.append([new_docs, sum_scores(new_docs)])
+    # pp(new_docs_search[:3])
+    # sorted_docs_search = list(sorted(new_docs_search, key=lambda x : x[1], reverse=True))
+    sorted_docs_search = sort_and_scale(new_docs_search, threshold=threshold)
+    pp(sorted_docs_search[:3])
+    # sorted_docs_search = [docs[0] for docs in sorted_docs_search]
+    return sorted_docs_search
+
+def set_line(doc, cpt, score=''):
     padding = 50
-    for i, doc_cohere in enumerate(docs_cohere):
-        if doc_cohere.metadata['relevance_score'] <= threshold:
-            continue
-        doc_cohere_cat = doc_cohere.metadata['category']
-        
-        doc_cohere_score = doc_cohere.metadata['relevance_score']
-        doc_cohere_id = '/'.join((doc_cohere_cat, doc_cohere.metadata["file_id"]))
+    # if doc.metadata['relevance_score'] <= threshold:
 
-        line = f'''<pre>{i+1:02}. {doc_cohere_id!s:<{padding}.{padding}} | Extract => {doc_cohere.page_content!s:<{padding}.{padding}} | Score : {doc_cohere_score:0.4f} |\n</pre>'''
-        
-        # print(line)
-        response_content += line
+    doc_cat = doc.metadata['category']
+    doc_id = '/'.join((doc_cat, doc.metadata["file_id"]))
+    
+    doc_score = doc.metadata['relevance_score']
+    doc_idx = doc.metadata['content_id']
+    if score=='':
+        line = f'''<pre>{cpt:02}. ({doc_idx:02}) {doc_id!s:<{padding}.{padding}} | Extract => {doc.page_content!s:<{padding}.{padding}} | Score : {doc_score:0.4f} |</pre>\n'''
+    else:
+        line = f'''<pre>{cpt:02}. ({doc_idx:02}) {doc_id!s:<{padding}.{padding}} | Extract => {doc.page_content!s:<{padding}.{padding}} | Score : {doc_score:0.4f} | Scaled : {score:0.4f}</pre>\n'''
+        line += '-'*len(line)+'\n'
+    
+    return line
+    # else:
+    #     return ''
+
+
+def print_results(search_text, threshold, is_multiple):
+    if not is_multiple:
+        docs_cohere = get_single_search(search_text=search_text)
+    else:
+        if ',' in search_text:
+            searches = [elt for elt in search_text.split(',')]
+        else:
+            gr.Error(message='You need to separate search words with commas(\",\").') 
+        docs = []
+        for search in searches:
+            docs.append(get_single_search(search_text=search))
+        docs_cohere = aggregate_multiple_search(
+            docs=docs,
+            threshold=threshold
+        )
+        # pp(docs_cohere[:3])
+    response_content = ''
+    cpt = 1
+    for doc_cohere in docs_cohere:
+        if isinstance(doc_cohere, List):
+            docs_user, total_score = doc_cohere
+            for i, doc in enumerate(docs_user):
+                if i == len(docs_user)-1:
+                    line = set_line(
+                        doc=doc,
+                        cpt=cpt,
+                        score=float(total_score)
+                    )
+                else:
+                    line = set_line(
+                        doc=doc,
+                        cpt=cpt,
+                    )
+                response_content +=line
+        else:
+            line = set_line(
+                doc=doc_cohere,
+                cpt=cpt,
+            )
+            response_content += line
+        cpt+=1
+    return response_content
+
+
+def prompt_ranking(history, search_text, threshold, is_multiple):
+    response_content = print_results(
+        search_text=search_text,
+        threshold=threshold,
+        is_multiple=is_multiple
+    )
     print(response_content)
-
     history = [[None, '']]
     for char in response_content:
         history[-1][-1] += char
@@ -184,8 +269,16 @@ with gr.Blocks(title="Search CV") as demo:
                 step=0.05,
                 scale=1,
                 interactive=True,
+                show_label=True,
                 label='Threshold',
                 container=False
+            )
+            multiple_search = gr.Checkbox(
+                value=False,
+                show_label=True,
+                label='Multiple search ?',
+                scale=1,
+                interactive=True
             )
             btn_send = gr.Button(
                 value='Search',
@@ -197,12 +290,6 @@ with gr.Blocks(title="Search CV") as demo:
             height=500,
             bubble_full_width=False,
         )
-        # output_result = gr.Chatbot(
-        #     label='Output results',
-        #     lines=25,
-        #     max_lines=30,
-        #     interactive=False,
-        # )
         
     with gr.Row():            
         clear_btn = gr.ClearButton(value='🔄 Clear history')
@@ -214,12 +301,12 @@ with gr.Blocks(title="Search CV") as demo:
     )
     btn_send.click(
         fn=prompt_ranking,
-        inputs=[chatbot, search_bar, slider],
+        inputs=[chatbot, search_bar, slider, multiple_search],
         outputs=[chatbot]
     )
     search_bar.submit(
         fn=prompt_ranking,
-        inputs=[chatbot, search_bar, slider],
+        inputs=[chatbot, search_bar, slider, multiple_search],
         outputs=[chatbot]
     )
 
