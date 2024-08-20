@@ -1,0 +1,29 @@
+[tool.poetry]
+name = "search-demo"
+version = "0.1.0"
+description = ""
+authors = ["Vincent"]
+readme = "README.md"
+packages = [{include = "search_demo"}]
+
+[tool.poetry.dependencies]
+python = "^3.11"
+gradio = "^4.41.0"
+pymupdf = "^1.24.9"
+pdfminer-six = "^20240706"
+python-dotenv = "^1.0.1"
+openai = "^1.40.1"
+torch = "^2.4.0"
+langchain = "^0.2.12"
+langchain-community = "^0.2.11"
+cohere = "^5.6.2"
+langchain-cohere = "^0.2.0"
+langchain-huggingface = "^0.0.3"
+faiss-cpu = "^1.8.0.post1"
+flashrank = "^0.2.8"
+getkey = "^0.6.5"
+
+
+[build-system]
+requires = ["poetry-core"]
+build-backend = "poetry.core.masonry.api"
