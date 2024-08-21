@@ -34,6 +34,8 @@ from langchain_core.runnables import chain
 from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
+from langchain_community.document_compressors.openvino_rerank import OpenVINOReranker
+
 from pprint import pp
 from sklearn.preprocessing import MinMaxScaler
 from embedding_model import (
@@ -46,17 +48,28 @@ N = 25
 search_kwargs = {'k':K}
 DB = FAISS.load_local(DB_NAME, EMBEDDINGS, allow_dangerous_deserialization=True).as_retriever(search_kwargs=search_kwargs)
 # COMPRESSOR_FLASH = FlashrankRerank(top_n=N)
-# COMPRESSION_RETRIEVER_FLASH = ContextualCompressionRetriever(
+# COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
 #     base_compressor=COMPRESSOR_FLASH,
 #     base_retriever=DB
 # )
 
 COMPRESSOR_COHERE = CohereRerank(top_n=N, model='rerank-english-v3.0')
 
-COMPRESSION_RETRIEVER_COHERE = ContextualCompressionRetriever(
+COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
     base_compressor=COMPRESSOR_COHERE,
     base_retriever=DB
 )
+
+# ov_kwargs = {'use_cache':True, 'device':'mps','framework':'pt'}
+# OV_MODEL_NAME = 'BAAI/bge-reranker-large'
+# OV_COMPRESSOR = OpenVINOReranker(
+#     model_name_or_path=OV_MODEL_NAME,
+#     top_n=N,
+#     model_kwargs=ov_kwargs
+# )
+# COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
+#     base_compressor=OV_COMPRESSOR, base_retriever=DB
+# )
 
 
 # client_openai = OpenAI(
@@ -101,10 +114,13 @@ def flatten(list_of_lists:List[List[str]]) -> List[str]:
 
 def get_single_search(search_text):
     print(f'''Search text : {search_text}''')
-    docs_cohere = COMPRESSION_RETRIEVER_COHERE.invoke(
+    # docs_cohere = COMPRESSION_RETRIEVER_COHERE.invoke(
+    #     input=search_text
+    # )
+    docs = COMPRESSION_RETRIEVER.invoke(
         input=search_text
     )
-    return docs_cohere
+    return docs
 
 def sum_scores(docs):
     total_score = np.sum([doc.metadata['relevance_score'] for doc in docs])
@@ -147,14 +163,13 @@ def aggregate_multiple_search(docs:List[List[Document]], threshold:float):
     # pp(new_docs_search[:3])
     # sorted_docs_search = list(sorted(new_docs_search, key=lambda x : x[1], reverse=True))
     sorted_docs_search = sort_and_scale(new_docs_search, threshold=threshold)
-    pp(sorted_docs_search[:3])
+    # pp(sorted_docs_search[:3])
     # sorted_docs_search = [docs[0] for docs in sorted_docs_search]
     return sorted_docs_search
 
 def set_line(doc, cpt, score=''):
     padding = 50
     # if doc.metadata['relevance_score'] <= threshold:
-
     doc_cat = doc.metadata['category']
     doc_id = '/'.join((doc_cat, doc.metadata["file_id"]))
     
@@ -173,25 +188,26 @@ def set_line(doc, cpt, score=''):
 
 def print_results(search_text, threshold, is_multiple):
     if not is_multiple:
-        docs_cohere = get_single_search(search_text=search_text)
+        docs = get_single_search(search_text=search_text)
+        docs = [doc for doc in docs if doc.metadata['relevance_score'] > threshold]
     else:
         if ',' in search_text:
             searches = [elt for elt in search_text.split(',')]
         else:
-            gr.Error(message='You need to separate search words with commas(\",\").') 
+            print('error')
+            raise gr.Error(message='You need to separate search words with commas(\",\").',duration=3) 
         docs = []
         for search in searches:
             docs.append(get_single_search(search_text=search))
-        docs_cohere = aggregate_multiple_search(
+        docs = aggregate_multiple_search(
             docs=docs,
             threshold=threshold
         )
-        # pp(docs_cohere[:3])
     response_content = ''
     cpt = 1
-    for doc_cohere in docs_cohere:
-        if isinstance(doc_cohere, List):
-            docs_user, total_score = doc_cohere
+    for doc in docs:
+        if isinstance(doc, List):
+            docs_user, total_score = doc
             for i, doc in enumerate(docs_user):
                 if i == len(docs_user)-1:
                     line = set_line(
@@ -207,7 +223,7 @@ def print_results(search_text, threshold, is_multiple):
                 response_content +=line
         else:
             line = set_line(
-                doc=doc_cohere,
+                doc=doc,
                 cpt=cpt,
             )
             response_content += line
@@ -250,6 +266,24 @@ def active_button(input_box):
         return gr.Button(interactive=False)
     else:
         return gr.Button(interactive=True)
+
+def active_multi_search(input_box):
+    if ',' in input_box:
+        return gr.Checkbox(
+                value=True,
+                show_label=True,
+                label='Multiple search ?',
+                scale=1,
+                interactive=True
+            )
+    else:
+        return gr.Checkbox(
+                value=False,
+                show_label=True,
+                label='Multiple search ?',
+                scale=1,
+                interactive=True
+            )
 
 # var = getkey()
 
@@ -298,6 +332,11 @@ with gr.Blocks(title="Search CV") as demo:
         fn=active_button,
         inputs=[search_bar],
         outputs=[btn_send]
+    )
+    search_bar.input(
+        fn=active_multi_search,
+        inputs=[search_bar],
+        outputs=[multiple_search]
     )
     btn_send.click(
         fn=prompt_ranking,
