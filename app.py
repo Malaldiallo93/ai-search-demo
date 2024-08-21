@@ -134,7 +134,7 @@ def sort_and_scale(scores, threshold):
     tmp = scaler.fit_transform(scores.reshape(-1, 1))
     indices = np.where(tmp.squeeze() > threshold)[0]
     scores = tmp[indices]
-    docs = docs[:indices[-1]]
+    docs = docs[:indices[-1]+1]
     return [[doc, score] for doc, score in zip(docs, scores)]
 
 
@@ -143,28 +143,28 @@ def aggregate_multiple_search(docs:List[List[Document]], threshold:float):
     new_docs_search = []
     for initial in initial_search_docs:
         new_docs = []
-        new_docs.append(initial)
-        initial_idx = initial.metadata['content_id']
-        initial_id = '/'.join((initial.metadata['category'], initial.metadata['file_id']))
-        for other_search in docs[1:]:
-            for other in other_search:
-                other_idx = other.metadata['content_id']
-                other_id = '/'.join((other.metadata['category'], other.metadata['file_id']))
-                
-                other_copy = copy.deepcopy(other)
-                other_copy.metadata['content_id'] = '-'*len(str(other.metadata['content_id']))
-                other_copy.metadata['file_id'] = '-'*len(other.metadata['file_id'])
-                other_copy.metadata['category'] = '-'*len(other.metadata['category'])
-                # print(f'''{initial_idx} == {other_idx}''')
-                # print(f'''{initial_id} == {other_id}''')
-                if initial_id==other_id:
-                    new_docs.append(other_copy)
+        # print(initial.metadata['file_id'] not in [doc[0][0].metadata['file_id'] for doc in new_docs_search])
+        if initial.metadata['file_id'] not in [doc[0][0].metadata['file_id'] for doc in new_docs_search]:
+            # pp([doc[0][0].metadata['file_id'] for doc in new_docs_search])
+            # print(initial.metadata['file_id'])
+            new_docs.append(initial)
+            initial_id = '/'.join((initial.metadata['category'], initial.metadata['file_id']))
+            for other_search in docs[1:]:
+                for other in other_search:
+                    other_id = '/'.join((other.metadata['category'], other.metadata['file_id']))
+                    
+                    other_copy = copy.deepcopy(other)
+                    other_copy.metadata['content_id'] = '-'*len(str(other.metadata['content_id']))
+                    other_copy.metadata['file_id'] = '-'*len(other.metadata['file_id'])
+                    other_copy.metadata['category'] = '-'*len(other.metadata['category'])
+
+                    if initial_id==other_id:
+                        new_docs.append(other_copy)
+        else:
+            continue
         new_docs_search.append([new_docs, sum_scores(new_docs)])
-    # pp(new_docs_search[:3])
-    # sorted_docs_search = list(sorted(new_docs_search, key=lambda x : x[1], reverse=True))
+        # print(new_docs_search[-1])
     sorted_docs_search = sort_and_scale(new_docs_search, threshold=threshold)
-    # pp(sorted_docs_search[:3])
-    # sorted_docs_search = [docs[0] for docs in sorted_docs_search]
     return sorted_docs_search
 
 def set_line(doc, cpt, score=''):
@@ -185,11 +185,22 @@ def set_line(doc, cpt, score=''):
     # else:
     #     return ''
 
+def keep_first_occ(docs):
+    already_in = []
+    no_dupplicates = []
+    for doc in docs:
+        if doc.metadata['file_id'] not in already_in:
+            no_dupplicates.append(doc)
+            already_in.append(doc.metadata['file_id'])
+    return no_dupplicates
 
 def print_results(search_text, threshold, is_multiple):
     if not is_multiple:
         docs = get_single_search(search_text=search_text)
         docs = [doc for doc in docs if doc.metadata['relevance_score'] > threshold]
+        docs_file_id = [doc.metadata['file_id'] for doc in docs]
+        docs_file_id = list(set(docs_file_id))
+        docs = keep_first_occ(docs=docs)
     else:
         if ',' in search_text:
             searches = [elt for elt in search_text.split(',')]
