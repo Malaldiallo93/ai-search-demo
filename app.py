@@ -24,7 +24,6 @@ from typing import (
     Union
 )
 from pathlib import Path
-
 from langchain.output_parsers import PydanticOutputParser
 from langchain.prompts import PromptTemplate
 from langchain.retrievers import ContextualCompressionRetriever
@@ -35,7 +34,6 @@ from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
 from langchain_community.document_compressors.openvino_rerank import OpenVINOReranker
-
 from pprint import pp
 from sklearn.preprocessing import MinMaxScaler
 from embedding_model import (
@@ -43,51 +41,41 @@ from embedding_model import (
     EMBEDDINGS
 )
 
-K = 50
-N = 25
-search_kwargs = {'k':K}
+# Configuration for the retrieval and compression system
+K = 50  # Number of top results to retrieve
+N = 25  # Number of top reranked results
+search_kwargs = {'k': K}  # Search parameters for retrieval
+
+# Load the FAISS vector store for efficient document retrieval
 DB = FAISS.load_local(DB_NAME, EMBEDDINGS, allow_dangerous_deserialization=True).as_retriever(search_kwargs=search_kwargs)
-# COMPRESSOR_FLASH = FlashrankRerank(top_n=N)
-# COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
-#     base_compressor=COMPRESSOR_FLASH,
-#     base_retriever=DB
-# )
 
 COMPRESSOR_COHERE = CohereRerank(top_n=N, model='rerank-english-v3.0')
-
 COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
     base_compressor=COMPRESSOR_COHERE,
     base_retriever=DB
 )
 
-# ov_kwargs = {'use_cache':True, 'device':'mps','framework':'pt'}
-# OV_MODEL_NAME = 'BAAI/bge-reranker-large'
-# OV_COMPRESSOR = OpenVINOReranker(
-#     model_name_or_path=OV_MODEL_NAME,
-#     top_n=N,
-#     model_kwargs=ov_kwargs
-# )
-# COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
-#     base_compressor=OV_COMPRESSOR, base_retriever=DB
-# )
+def rank_reordering(docs: List[Document], k: int = 10) -> List[Document]:
+    """
+    Reorder documents based on a computed relevance score and return the top `k` documents.
 
+    Args:
+        docs (List[Document]): List of documents to be reordered.
+        k (int): Number of top documents to return. Default is 10.
 
-# client_openai = OpenAI(
-#     api_key=os.environ.get("OPENAI_API_KEY")
-# )
-
-def rank_reordering(docs, k=10):
+    Returns:
+        List[Document]: List of top `k` reordered documents.
+    """
     rerank_ranking = {doc.metadata['file_id']: [] for doc in docs}
     n = len(docs)
     for i, doc in enumerate(docs):
-        i +=1
-        rerank_ranking[doc.metadata['file_id']] += [(n/i) * doc.metadata['relevance_score']]
-        # print(f"{doc.metadata['file_id']} : {n/i} * {doc.metadata['relevance_score']} = {(n/i) * doc.metadata['relevance_score']}")
-    # pp(rerank_ranking)
+        i += 1
+        rerank_ranking[doc.metadata['file_id']] += [(n / i) * doc.metadata['relevance_score']]
+    
     rerank_keys = rerank_ranking.keys()
-    avg_ranking = {key : np.sum(rerank_ranking[key]) for key in rerank_keys}
-    avg_ranking = dict(sorted(avg_ranking.items(), key=lambda x : x[1], reverse=True))
-    # pp(avg_ranking)
+    avg_ranking = {key: np.sum(rerank_ranking[key]) for key in rerank_keys}
+    avg_ranking = dict(sorted(avg_ranking.items(), key=lambda x: x[1], reverse=True))
+    
     new_docs = []
     already_in_keys = set()
     new_order_keys = list(avg_ranking.keys())
@@ -97,56 +85,88 @@ def rank_reordering(docs, k=10):
             if doc.metadata['file_id'] == new_order_keys[cpt] and new_order_keys[cpt] not in already_in_keys:
                 new_docs.append(doc)
                 already_in_keys.add(new_order_keys[cpt])
-                cpt +=1
+                cpt += 1
                 break
     return new_docs[:k]
 
-def flatten(list_of_lists:List[List[str]]) -> List[str]:
-    """Flatten a list of list.
+def flatten(list_of_lists: List[List[str]]) -> List[str]:
+    """
+    Flatten a list of lists into a single list.
+
     Args:
         list_of_lists (List[List[str]]): List of lists to flatten.
+
     Returns:
         List[str]: Flattened list.
     """
-    # print(list_of_lists)
+    return [doc for sublist in list_of_lists for doc in sublist]
 
-    return [doc for list in list_of_lists for doc in list]
+def get_single_search(search_text: str) -> List[Document]:
+    """
+    Perform a single search and return a list of documents.
 
-def get_single_search(search_text):
-    print(f'''Search text : {search_text}''')
-    # docs_cohere = COMPRESSION_RETRIEVER_COHERE.invoke(
-    #     input=search_text
-    # )
-    docs = COMPRESSION_RETRIEVER.invoke(
-        input=search_text
-    )
+    Args:
+        search_text (str): The search query.
+
+    Returns:
+        List[Document]: List of documents retrieved based on the search query.
+    """
+    print(f'Search text: {search_text}')
+    docs = COMPRESSION_RETRIEVER.invoke(input=search_text)
     return docs
 
-def sum_scores(docs):
+def sum_scores(docs: List[Document]) -> float:
+    """
+    Sum the relevance scores of a list of documents.
+
+    Args:
+        docs (List[Document]): List of documents.
+
+    Returns:
+        float: Total sum of relevance scores.
+    """
     total_score = np.sum([doc.metadata['relevance_score'] for doc in docs])
     return total_score
 
-def sort_and_scale(scores, threshold):
-    scores = list(sorted(scores, key=lambda x : x[1], reverse=True))
+def sort_and_scale(scores: List[Tuple[Document, float]], threshold: float) -> List[List[Union[Document, float]]]:
+    """
+    Sort and scale document scores, and filter based on a threshold.
+
+    Args:
+        scores (List[Tuple[Document, float]]): List of tuples containing documents and their scores.
+        threshold (float): Scaling threshold.
+
+    Returns:
+        List[List[Union[Document, float]]]: List of documents and 
+        their scaled scores after applying the threshold.
+    """
+    scores = list(sorted(scores, key=lambda x: x[1], reverse=True))
     docs, scores = zip(*scores)
     scores = np.array(scores)
     scaler = MinMaxScaler()
     tmp = scaler.fit_transform(scores.reshape(-1, 1))
     indices = np.where(tmp.squeeze() > threshold)[0]
     scores = tmp[indices]
-    docs = docs[:indices[-1]+1]
+    docs = docs[:indices[-1] + 1]
     return [[doc, score] for doc, score in zip(docs, scores)]
 
+def aggregate_multiple_search(docs: List[List[Document]], threshold: float) -> List[List[Union[Document, float]]]:
+    """
+    Aggregate results from multiple searches, sum their scores, and apply a threshold.
 
-def aggregate_multiple_search(docs:List[List[Document]], threshold:float):
+    Args:
+        docs (List[List[Document]]): List of document lists from multiple searches.
+        threshold (float): Threshold for filtering.
+
+    Returns:
+        List[List[Union[Document, float]]]: Aggregated results with documents
+        and their scores after applying the threshold.
+    """
     initial_search_docs = docs[0]
     new_docs_search = []
     for initial in initial_search_docs:
         new_docs = []
-        # print(initial.metadata['file_id'] not in [doc[0][0].metadata['file_id'] for doc in new_docs_search])
         if initial.metadata['file_id'] not in [doc[0][0].metadata['file_id'] for doc in new_docs_search]:
-            # pp([doc[0][0].metadata['file_id'] for doc in new_docs_search])
-            # print(initial.metadata['file_id'])
             new_docs.append(initial)
             initial_id = '/'.join((initial.metadata['category'], initial.metadata['file_id']))
             for other_search in docs[1:]:
@@ -154,38 +174,54 @@ def aggregate_multiple_search(docs:List[List[Document]], threshold:float):
                     other_id = '/'.join((other.metadata['category'], other.metadata['file_id']))
                     
                     other_copy = copy.deepcopy(other)
-                    other_copy.metadata['content_id'] = '-'*len(str(other.metadata['content_id']))
-                    other_copy.metadata['file_id'] = '-'*len(other.metadata['file_id'])
-                    other_copy.metadata['category'] = '-'*len(other.metadata['category'])
+                    other_copy.metadata['content_id'] = '-' * len(str(other.metadata['content_id']))
+                    other_copy.metadata['file_id'] = '-' * len(other.metadata['file_id'])
+                    other_copy.metadata['category'] = '-' * len(other.metadata['category'])
 
-                    if initial_id==other_id:
+                    if initial_id == other_id:
                         new_docs.append(other_copy)
         else:
             continue
         new_docs_search.append([new_docs, sum_scores(new_docs)])
-        # print(new_docs_search[-1])
     sorted_docs_search = sort_and_scale(new_docs_search, threshold=threshold)
     return sorted_docs_search
 
-def set_line(doc, cpt, score=''):
+def set_line(doc: Document, cpt: int, score: str = '') -> str:
+    """
+    Create a formatted string representation of a document for display.
+
+    Args:
+        doc (Document): Document to format.
+        cpt (int): Index of the document.
+        score (str, optional): Scaled score to include in the output. Default is ''.
+
+    Returns:
+        str: Formatted string representing the document.
+    """
     padding = 50
-    # if doc.metadata['relevance_score'] <= threshold:
     doc_cat = doc.metadata['category']
     doc_id = '/'.join((doc_cat, doc.metadata["file_id"]))
     
     doc_score = doc.metadata['relevance_score']
     doc_idx = doc.metadata['content_id']
-    if score=='':
+    if score == '':
         line = f'''<pre>{cpt:02}. ({doc_idx:02}) {doc_id!s:<{padding}.{padding}} | Extract => {doc.page_content!s:<{padding}.{padding}} | Score : {doc_score:0.4f} |</pre>\n'''
     else:
         line = f'''<pre>{cpt:02}. ({doc_idx:02}) {doc_id!s:<{padding}.{padding}} | Extract => {doc.page_content!s:<{padding}.{padding}} | Score : {doc_score:0.4f} | Scaled : {score:0.4f}</pre>\n'''
-        line += '-'*len(line)+'\n'
+        line += '-' * len(line) + '\n'
     
     return line
-    # else:
-    #     return ''
 
-def keep_first_occ(docs):
+def keep_first_occ(docs: List[Document]) -> List[Document]:
+    """
+    Remove duplicate documents, keeping only the first occurrence based on file ID.
+
+    Args:
+        docs (List[Document]): List of documents to filter.
+
+    Returns:
+        List[Document]: List with duplicate documents removed.
+    """
     already_in = []
     no_dupplicates = []
     for doc in docs:
@@ -194,7 +230,18 @@ def keep_first_occ(docs):
             already_in.append(doc.metadata['file_id'])
     return no_dupplicates
 
-def print_results(search_text, threshold, is_multiple):
+def print_results(search_text: str, threshold: float, is_multiple: bool) -> str:
+    """
+    Print formatted results based on search text and threshold.
+
+    Args:
+        search_text (str): Search query.
+        threshold (float): Threshold for filtering results.
+        is_multiple (bool): Whether to perform multiple searches.
+
+    Returns:
+        str: Formatted string of search results.
+    """
     if not is_multiple:
         docs = get_single_search(search_text=search_text)
         docs = [doc for doc in docs if doc.metadata['relevance_score'] > threshold]
@@ -206,7 +253,7 @@ def print_results(search_text, threshold, is_multiple):
             searches = [elt for elt in search_text.split(',')]
         else:
             print('error')
-            raise gr.Error(message='You need to separate search words with commas(\",\").',duration=3) 
+            raise gr.Error(message='You need to separate search words with commas(\",\").', duration=3)
         docs = []
         for search in searches:
             docs.append(get_single_search(search_text=search))
@@ -220,7 +267,7 @@ def print_results(search_text, threshold, is_multiple):
         if isinstance(doc, List):
             docs_user, total_score = doc
             for i, doc in enumerate(docs_user):
-                if i == len(docs_user)-1:
+                if i == len(docs_user) - 1:
                     line = set_line(
                         doc=doc,
                         cpt=cpt,
@@ -231,18 +278,29 @@ def print_results(search_text, threshold, is_multiple):
                         doc=doc,
                         cpt=cpt,
                     )
-                response_content +=line
+                response_content += line
         else:
             line = set_line(
                 doc=doc,
                 cpt=cpt,
             )
             response_content += line
-        cpt+=1
+        cpt += 1
     return response_content
 
+def prompt_ranking(history: List[List[Any]], search_text: str, threshold: float, is_multiple: bool) -> Any:
+    """
+    Generate a ranking of search results and simulate typing animation for a chatbot.
 
-def prompt_ranking(history, search_text, threshold, is_multiple):
+    Args:
+        history (List[List[Any]]): Chat history for the chatbot.
+        search_text (str): Search query.
+        threshold (float): Threshold for filtering results.
+        is_multiple (bool): Whether to perform multiple searches.
+
+    Yields:
+        Any: Updated chat history with simulated typing effect.
+    """
     response_content = print_results(
         search_text=search_text,
         threshold=threshold,
@@ -255,56 +313,107 @@ def prompt_ranking(history, search_text, threshold, is_multiple):
         time.sleep(0.001)
         yield history
 
+def render_offer(history: List[List[Any]], filepath: str) -> Tuple[List[List[Any]], str]:
+    """
+    Render an offer by reading the content from a file and returning it along with chat history.
 
-def render_offer(history, filepath):
+    Args:
+        history (List[List[Any]]): Chat history.
+        filepath (str): Path to the file containing offer data.
+
+    Returns:
+        Tuple[List[List[Any]], str]: Updated chat history and file content.
+    """
     with open(filepath, 'r') as f:
         data = '\n'.join(f.readlines())
     return history, data
 
+def clear_chatbot(history: List[List[Any]], text: str) -> Tuple[str, str]:
+    """
+    Clear the chatbot history and reset input text.
 
-def clear_chatbot(history, text):
-    return '',''
+    Args:
+        history (List[List[Any]]): Current chat history.
+        text (str): Input text to reset.
 
-def clear_offer(file):
+    Returns:
+        Tuple[str, str]: Cleared chat history and reset input text.
+    """
+    return '', ''
+
+def clear_offer(file: Optional[str]) -> Tuple[None, None]:
+    """
+    Clear the offer by resetting the file content.
+
+    Args:
+        file (Optional[str]): Path to the offer file.
+
+    Returns:
+        Tuple[None, None]: Cleared offer content and file path.
+    """
     return None, None
 
-def empty_bar(value):
-    value = ''
-    return value
+def empty_bar(value: Any) -> str:
+    """
+    Provide an empty string for a progress bar or similar UI component.
 
-def active_button(input_box):
+    Args:
+        value (Any): Input value.
+
+    Returns:
+        str: Empty string.
+    """
+    return ''
+
+def active_button(input_box: str) -> gr.Button:
+    """
+    Enable or disable a button based on input box content.
+
+    Args:
+        input_box (str): Content of the input box.
+
+    Returns:
+        gr.Button: Enabled or disabled button.
+    """
     if input_box == "":
         return gr.Button(interactive=False)
     else:
         return gr.Button(interactive=True)
 
-def active_multi_search(input_box):
+def active_multi_search(input_box: str) -> gr.Checkbox:
+    """
+    Enable or disable the multiple search checkbox based on input box content.
+
+    Args:
+        input_box (str): Content of the input box.
+
+    Returns:
+        gr.Checkbox: Enabled or disabled checkbox.
+    """
     if ',' in input_box:
         return gr.Checkbox(
-                value=True,
-                show_label=True,
-                label='Multiple search ?',
-                scale=1,
-                interactive=True
-            )
+            value=True,
+            show_label=True,
+            label='Multiple search ?',
+            scale=1,
+            interactive=True
+        )
     else:
         return gr.Checkbox(
-                value=False,
-                show_label=True,
-                label='Multiple search ?',
-                scale=1,
-                interactive=True
-            )
+            value=False,
+            show_label=True,
+            label='Multiple search ?',
+            scale=1,
+            interactive=True
+        )
 
-# var = getkey()
-
+# UI definition using Gradio
 with gr.Blocks(title="Search CV") as demo:
     with gr.Column():
         with gr.Row():
             search_bar = gr.Textbox(
                 placeholder='Enter search here...',
                 label='Search bar',
-                container=False,
                 scale=3
             )
             slider = gr.Slider(
@@ -312,18 +421,15 @@ with gr.Blocks(title="Search CV") as demo:
                 maximum=1.,
                 value=0.5,
                 step=0.05,
-                scale=1,
                 interactive=True,
                 show_label=True,
-                label='Threshold',
-                container=False
+                label='Threshold'
             )
             multiple_search = gr.Checkbox(
                 value=False,
                 show_label=True,
                 label='Multiple search ?',
-                scale=1,
-                interactive=True
+                scale=1
             )
             btn_send = gr.Button(
                 value='Search',
@@ -333,7 +439,7 @@ with gr.Blocks(title="Search CV") as demo:
         chatbot = gr.Chatbot(
             elem_id='chatbot',
             height=500,
-            bubble_full_width=False,
+            bubble_full_width=False
         )
         
     with gr.Row():            
@@ -367,8 +473,6 @@ with gr.Blocks(title="Search CV") as demo:
     )
 
 demo.launch()
-
-
 
 # if __name__ == "__main__":
 #     main()
