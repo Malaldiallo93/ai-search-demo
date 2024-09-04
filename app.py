@@ -26,7 +26,10 @@ from typing import (
 from pathlib import Path
 from langchain.output_parsers import PydanticOutputParser
 from langchain.prompts import PromptTemplate
-from langchain.retrievers import ContextualCompressionRetriever
+from langchain.retrievers import (
+    ContextualCompressionRetriever,
+    EnsembleRetriever
+)
 from langchain_cohere import CohereRerank
 from langchain_core.documents import Document
 from langchain_core.runnables import chain
@@ -34,25 +37,41 @@ from langchain_community.document_loaders import UnstructuredPDFLoader
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_compressors.flashrank_rerank import FlashrankRerank
 from langchain_community.document_compressors.openvino_rerank import OpenVINOReranker
+from langchain_community.retrievers import BM25Retriever
 from pprint import pp
 from sklearn.preprocessing import MinMaxScaler
 from embedding_model import (
     DB_NAME,
-    EMBEDDINGS
+    EMBEDDINGS,
 )
 
 # Configuration for the retrieval and compression system
-K = 50  # Number of top results to retrieve
 N = 25  # Number of top reranked results
-search_kwargs = {'k': K}  # Search parameters for retrieval
+K = 50  # Number of top results to retrieve
+ALPHA = 0.5
 
 # Load the FAISS vector store for efficient document retrieval
-DB = FAISS.load_local(DB_NAME, EMBEDDINGS, allow_dangerous_deserialization=True).as_retriever(search_kwargs=search_kwargs)
+DB = FAISS.load_local(DB_NAME, EMBEDDINGS, allow_dangerous_deserialization=True)
+search_kwargs = {'k': K}  # Search parameters for retrieval
+
+all_docs = DB.similarity_search('', k=DB.index.ntotal)
+BM25_index = BM25Retriever.from_documents(all_docs)
+BM25_index.k = K
+
+RETRIEVER = EnsembleRetriever(
+    retrievers=[
+        DB.as_retriever(search_kwargs=search_kwargs),
+        BM25_index
+    ],
+    weights=[ALPHA, 1-ALPHA]
+)
+
+
 
 COMPRESSOR_COHERE = CohereRerank(top_n=N, model='rerank-english-v3.0')
 COMPRESSION_RETRIEVER = ContextualCompressionRetriever(
     base_compressor=COMPRESSOR_COHERE,
-    base_retriever=DB
+    base_retriever=RETRIEVER
 )
 
 def rank_reordering(docs: List[Document], k: int = 10) -> List[Document]:

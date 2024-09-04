@@ -10,3 +10,4 @@ EMBEDDINGS = HuggingFaceEmbeddings(
 )
 
 DB_NAME = 'faiss_db_react'
+# DB_NAME = 'faiss_db_golden'
